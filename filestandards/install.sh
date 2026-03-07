@@ -5,8 +5,11 @@ if [[ $1 != "" ]]; then
 fi
 
 mkdir -p build
-script -q /dev/null -c "cmake -B build $ARGS && cmake --build build && sudo cmake --install build" \
+
+script -q /dev/null -c "cmake -B build $ARGS -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    && cmake --build build && sudo cmake --install build" \
     | tee ./build/build.log
+
 
 # Copyright (c) $#$year$#$, Maxamilian Kidd-May
 # All rights reserved.

@@ -23,6 +23,11 @@ target_link_libraries(create
 )
 target_compile_features(create PUBLIC cxx_std_20)
 
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # Copyright (c) 2023, Maxamilian Kidd-May
 # All rights reserved.
 
