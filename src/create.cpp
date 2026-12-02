@@ -11,6 +11,9 @@ int main(int argc, char** argv) {
     bool Force = 0;
     int QuickstartFlag = 0;
     int AdditionalFlag = 0;
+    int NoGitHubFlag = 0;
+    int NoCcorralFlag = 0;
+    std::string Colour = "";
     std::string Additional = "";
     std::string Type = "";
     std::string Name = "";
@@ -30,6 +33,9 @@ int main(int argc, char** argv) {
         { "name", required_argument, NULL, 'n' },
         { "test", no_argument, &TestFlag, 1 },
         { "quickstart", no_argument, &QuickstartFlag, 1 },
+        { "no-github", no_argument, &NoGitHubFlag, 1 },
+        { "no-ccorral", no_argument, &NoCcorralFlag, 1 },
+        { "colour", required_argument, NULL, 'o' },
         { 0 }
     };
 
@@ -93,6 +99,12 @@ int main(int argc, char** argv) {
         case 'q':
             QuickstartFlag = 1;
             break;
+        case 'o':
+            Colour = optarg;
+            break;
+        case 0:
+            // long option that only sets a flag
+            break;
         case '?':
             Usage();
             return EXIT_FAILURE;
@@ -120,18 +132,13 @@ int main(int argc, char** argv) {
     }
 
     if(CreateFlag) {
-        if(Type == "cpp") {
-            try { BuildFS(Name, Type, Force); }
-            catch(std::string Message) {
-                Usage(Message);
-                return EXIT_FAILURE;
-            }
-            catch(const char *Message) {
-                Usage(Message);
-                return EXIT_FAILURE;
-            }
-        }
-        return EXIT_SUCCESS;
+        CreateOptions O;
+        O.Name = Name;
+        O.Type = Type;
+        O.GitHub = !NoGitHubFlag;
+        O.Ccorral = !NoCcorralFlag;
+        O.Colour = Colour;
+        return CreateProject(O);
     }
 
     if(AddFlag) {
@@ -142,6 +149,10 @@ int main(int argc, char** argv) {
         }
         catch(const char *Message) {
             Usage(Message);
+            return EXIT_FAILURE;
+        }
+        catch(const std::exception &E) {
+            Usage(E.what());
             return EXIT_FAILURE;
         }
         return EXIT_SUCCESS;
@@ -159,6 +170,10 @@ int main(int argc, char** argv) {
         }
         catch(const char *Message) {
             Usage(Message);
+            return EXIT_FAILURE;
+        }
+        catch(const std::exception &E) {
+            Usage(E.what());
             return EXIT_FAILURE;
         }
         return EXIT_SUCCESS;
@@ -188,20 +203,17 @@ void PrintVersion() {
     std::cout << ProgramName << ": version " << Version << std::endl;
 }
 
-void SetupDir(std::string Name) {
-    const std::string Path = BasePath + Name;
-    k::MkDir(Path);
-    chdir(Path.c_str());
-}
-
 void SetupDirinDir(std::string Name) {
     const std::string Path = Name;
     k::MkDir(Path);
     chdir(Path.c_str());
 }
 
-void BuildFS(std::string Name, std::string Type, bool Force) {
-    SetupDir(Name);
+// Writes the C++/CMake skeleton into the current directory. Nothing is
+// staged here: the repo does not exist yet, and a stray `git add` would land
+// in whatever repo encloses the base dir.
+void BuildFS(std::string Name, bool Force) {
+    StageWithGit = false;
     Add(Name, "cpp", "main", Force, 0);
     Add("config", "cpp", "", Force, 0);
     Add(Name, "cmake", "", Force, 0);
@@ -209,7 +221,7 @@ void BuildFS(std::string Name, std::string Type, bool Force) {
     Add("", "gdb", "", Force, 0);
     Add("", "gitignore", "", Force, 0);
     Add("", "license", "", Force, 0);
-    CreateRepo(Name);
+    StageWithGit = true;
 }
 
 void Add(std::string Name, std::string Type, std::string Additional, bool Force, int Quickstart) {
@@ -253,7 +265,7 @@ void Add(std::string Name, std::string Type, std::string Additional, bool Force,
         if(Name == "") throw "Passing a name is required for this operation";
         CreateFile(GetContent("CMakeLists.txt", Name), "CMakeLists.txt", Force);
         CreateFile(GetContent("install.sh"), "install.sh", Force);
-        int result = k::ExecCmd("chmod +x install.sh");
+        MakeExecutable("install.sh");
         CreateFile(GetContent("cmake.yml"), ".github/workflows/", "cmake.yml", Force);
         Git("add CMakeLists.txt");
         Git("add .github");
@@ -274,39 +286,28 @@ void Add(std::string Name, std::string Type, std::string Additional, bool Force,
         if(Name == "") throw "Passing a name is required for this operation";
         if (Additional == "install") {
             CreateFile("#!/bin/bash\n\ng++ " + Name + ".cpp -o " + Name, "install.sh", Force);
-            int result = k::ExecCmd("chmod +x install.sh");
+            MakeExecutable("install.sh");
         } else {
             CreateFile("#!/bin/bash\n", Name + ".sh", Force);
-            int result = k::ExecCmd("chmod +x " + Name + ".sh");
-            Git("add" + Name + ".sh");
+            MakeExecutable(Name + ".sh");
+            Git("add " + Name + ".sh");
         }
     } else if(Type == "python" || Type == "py") {
         if(Name == "") throw "Passing a name is required for this operation";
         CreateFile(Python, Name + ".py", Force);
-        Git("add" + Name + ".py");
+        Git("add " + Name + ".py");
     } else
         throw "Passing a type is required for this operation";
     return;
 }
 
 bool Git(std::string Cmd) {
+    if(!StageWithGit) return 0;
     Cmd =  "git " + Cmd + Sh;
     std::string Output;
     int result = k::ExecCmd(Cmd, Output);
     /* std::cout << "0: " << Output << std::endl; */
     return result;
-}
-
-bool CreateRepo(std::string Name) {
-    Git("init");
-    Git("branch -m main");
-    Git("remote add master " + BaseURL + "/" + Name);
-    Git("add *; shopt -s dotglob; git add *");
-    Git("commit -am \"intial commit\"");
-    Git("pull");
-    Git("branch  --set-upstream-to=master/main main");
-    Git("push --set-upstream master main");
-    return 0;
 }
 
 bool Exists(const char *Name) {
@@ -326,7 +327,7 @@ bool Exists(std::string Name) {
 void CreateFile(std::string Content, std::string Name, bool Force) {
     if(!Force)
         if(Exists(Name)) throw "A '" + Name + "' file exists! If you are sure you want to do this use -f / --force.";
-    k::WriteFileLines(Content, Name);
+    WriteFile(Content, Name);
 }
 
 void CreateFile(std::string Content, std::string Path, std::string Name, bool Force) {
@@ -345,7 +346,7 @@ void CreateFile(std::string Content, std::string Path, std::string Name, bool Fo
         else path = p;
         k::MkDir(path);
     }
-    k::WriteFileLines(Content, Path + "/" + Name);
+    WriteFile(Content, Path + "/" + Name);
 }
 
 std::string GetContent(std::string FileStandard, std::string Name) {
@@ -353,7 +354,9 @@ std::string GetContent(std::string FileStandard, std::string Name) {
     std::string ProjectName = fs::current_path().filename();
 
     std::string Line;
-    std::ifstream FileToRead(FileStandardsPath + "/" + FileStandard);
+    std::ifstream FileToRead(FileStandardsPath() + FileStandard);
+    if(!FileToRead.is_open())
+        throw "Missing file standard " + FileStandardsPath() + FileStandard + " (run install.sh)";
     while(getline(FileToRead, Line)) {
         std::string L = Line;
         std::vector<std::string> Words;
@@ -364,9 +367,10 @@ std::string GetContent(std::string FileStandard, std::string Name) {
                 Word = Name;
                 Word[0] = toupper(Name[0]);
             } else if(Word == "NAME") {
+                // used in header guards, so anything not alphanumeric becomes _
                 Word = Name;
                 for(int i(0); i<Word.size(); i++)
-                    Word[i] = toupper(Word[i]);
+                    Word[i] = isalnum((unsigned char)Word[i]) ? toupper(Word[i]) : '_';
             } else if(Word == "name")
                 Word = Name;
             else if(Word == "programname")
@@ -374,7 +378,7 @@ std::string GetContent(std::string FileStandard, std::string Name) {
             else if(Word == "PROGRAMNAME") {
                 Word = ProjectName;
                 for(int i(0); i<Word.size(); i++)
-                    Word[i] = toupper(Word[i]);
+                    Word[i] = isalnum((unsigned char)Word[i]) ? toupper(Word[i]) : '_';
             } else if(Word == "year")
                 Word = Year;
             LineOut = LineOut + Word;
@@ -390,7 +394,9 @@ std::string GetContent(std::string FileStandard) {
     std::string Content;
 
     std::string Line;
-    std::ifstream FileToRead(FileStandardsPath + "/" + FileStandard);
+    std::ifstream FileToRead(FileStandardsPath() + FileStandard);
+    if(!FileToRead.is_open())
+        throw "Missing file standard " + FileStandardsPath() + FileStandard + " (run install.sh)";
     while(getline(FileToRead, Line)) {
         std::string L = Line;
         std::vector<std::string> Words;
@@ -406,6 +412,195 @@ std::string GetContent(std::string FileStandard) {
 
     FileToRead.close();
     return Content;
+}
+
+void MakeExecutable(const std::string &Path) {
+    std::error_code Ec;
+    fs::permissions(Path, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                    fs::perm_options::add, Ec);
+    if(Ec) throw "Could not make " + Path + " executable: " + Ec.message();
+}
+
+void WriteFile(const std::string &Content, const std::string &Path) {
+    std::ofstream Out(Path);
+    if(!Out.is_open()) throw "Could not open " + Path + " for writing";
+    Out << Content;
+    Out.close();
+    if(Out.fail()) throw "Could not write " + Path;
+}
+
+// Runs a command without a shell, in Dir, with stdin from /dev/null.
+// stdout and stderr are captured together in Output. Returns the exit
+// status, or -1 if the command could not be started or was killed.
+int Run(const std::vector<std::string> &Args, const std::string &Dir, std::string &Output) {
+    Output.clear();
+    int Pipe[2];
+    if(pipe(Pipe) != 0) return -1;
+    pid_t Pid = fork();
+    if(Pid < 0) {
+        close(Pipe[0]);
+        close(Pipe[1]);
+        return -1;
+    }
+    if(Pid == 0) {
+        int DevNull = open("/dev/null", O_RDONLY);
+        if(DevNull >= 0) dup2(DevNull, 0);
+        dup2(Pipe[1], 1);
+        dup2(Pipe[1], 2);
+        close(Pipe[0]);
+        close(Pipe[1]);
+        if(!Dir.empty() && chdir(Dir.c_str()) != 0) {
+            perror(("chdir " + Dir).c_str());
+            _exit(127);
+        }
+        // never wait on a prompt: this may run from a service with no terminal
+        setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        setenv("GH_PROMPT_DISABLED", "1", 1);
+        std::vector<char *> Argv;
+        for(const std::string &A: Args) Argv.push_back(const_cast<char *>(A.c_str()));
+        Argv.push_back(nullptr);
+        execvp(Argv[0], Argv.data());
+        perror(("exec " + Args[0]).c_str());
+        _exit(127);
+    }
+    close(Pipe[1]);
+    char Buf[4096];
+    ssize_t N;
+    while((N = read(Pipe[0], Buf, sizeof Buf)) > 0 || (N < 0 && errno == EINTR))
+        if(N > 0) Output.append(Buf, N);
+    close(Pipe[0]);
+    int Status;
+    while(waitpid(Pid, &Status, 0) < 0)
+        if(errno != EINTR) return -1;
+    if(WIFEXITED(Status)) return WEXITSTATUS(Status);
+    return -1;
+}
+
+// Last non-empty line of a command's output, for one-line error messages
+static std::string LastLine(const std::string &Output) {
+    std::string Line, Last;
+    std::stringstream S(Output);
+    while(std::getline(S, Line))
+        if(Line.find_first_not_of(" \t\r") != std::string::npos) Last = Line;
+    return Last;
+}
+
+// Runs a command and throws a one-line error if it fails
+void MustRun(const std::vector<std::string> &Args, const std::string &Dir) {
+    std::string Output;
+    int Result = Run(Args, Dir, Output);
+    if(Result != 0) {
+        std::string Cmd;
+        for(const std::string &A: Args) Cmd += (Cmd.empty() ? "" : " ") + A;
+        std::string Detail = LastLine(Output);
+        throw "'" + Cmd + "' failed (exit " + std::to_string(Result) + ")"
+            + (Detail.empty() ? "" : ": " + Detail);
+    }
+}
+
+std::string CcorralContent(const std::string &Colour) {
+    std::string ColourLine = (Colour.empty() || Colour == "none")
+        ? "#CCORRAL_COLOR=cyan\n" : "CCORRAL_COLOR=" + Colour + "\n";
+    return CcorralHeader + ColourLine + CcorralFooter;
+}
+
+std::string MitLicense() {
+    return "MIT License\n\nCopyright (c) " + Year + " " + Author + "\n\n" + MitLicenseBody;
+}
+
+static void Fail(const std::string &Message) {
+    std::cerr << ProgramName << ": " << Message << std::endl;
+}
+
+// create -c: validate everything, refuse before touching anything, then
+// build the project, commit, and optionally push to a new private GitHub repo.
+// On success the absolute project path is the last line on stdout.
+int CreateProject(const CreateOptions &O) {
+    if(O.Type != "blank" && O.Type != "cpp") {
+        Fail(O.Type.empty() ? "-c needs a type: -t blank or -t cpp"
+                            : "-c does not support type '" + O.Type + "' (use blank or cpp)");
+        return EXIT_FAILURE;
+    }
+    static const std::regex NameRe("^[A-Za-z0-9][A-Za-z0-9._-]*$");
+    if(!std::regex_match(O.Name, NameRe)) {
+        Fail("invalid name '" + O.Name + "': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$");
+        return EXIT_FAILURE;
+    }
+    if(!O.Colour.empty() && O.Colour != "none"
+            && std::find(Colours.begin(), Colours.end(), O.Colour) == Colours.end()) {
+        Fail("invalid colour '" + O.Colour + "': use red green yellow blue purple cyan orange pink or none");
+        return EXIT_FAILURE;
+    }
+
+    const std::string Base = BasePath();
+    const std::string Path = fs::absolute(fs::path(Base) / O.Name).lexically_normal().string();
+    std::error_code Ec;
+    if(fs::exists(fs::symlink_status(Path, Ec)) ) {
+        Fail(Path + " already exists");
+        return EXIT_FAILURE;
+    }
+    const std::string Repo = GitHubOwner + "/" + O.Name;
+    if(O.GitHub) {
+        std::string Output;
+        int Result = Run({ "gh", "repo", "view", Repo, "--json", "name" }, "", Output);
+        if(Result == 0) {
+            Fail("GitHub repo " + Repo + " already exists");
+            return EXIT_FAILURE;
+        }
+        if(Output.find("Could not resolve to a Repository") == std::string::npos) {
+            std::string Detail = LastLine(Output);
+            Fail("could not check GitHub for " + Repo + " (gh exit " + std::to_string(Result) + ")"
+                 + (Detail.empty() ? "" : ": " + Detail));
+            return EXIT_FAILURE;
+        }
+    }
+
+    // Past this point the directory is ours. If anything fails before
+    // GitHub is touched, remove it so a retry starts clean.
+    bool GitHubTouched = false;
+    try {
+        fs::create_directories(Base, Ec);
+        if(Ec) throw "could not create base dir " + Base + ": " + Ec.message();
+        if(!fs::create_directory(Path, Ec) || Ec)
+            throw "could not create " + Path + (Ec ? ": " + Ec.message() : "");
+        if(chdir(Path.c_str()) != 0) throw "could not enter " + Path;
+
+        if(O.Type == "blank") {
+            WriteFile("# " + O.Name + "\n", "README.md");
+            WriteFile(".ccorral\n", ".gitignore");
+            WriteFile(MitLicense(), "LICENSE");
+        } else {
+            BuildFS(O.Name, false);
+        }
+        if(O.Ccorral) WriteFile(CcorralContent(O.Colour), ".ccorral");
+
+        MustRun({ "git", "init", "-q", "-b", "main" }, Path);
+        MustRun({ "git", "add", "-A" }, Path);
+        MustRun({ "git", "commit", "-q", "-m", "Initial commit" }, Path);
+
+        if(O.GitHub) {
+            GitHubTouched = true;
+            MustRun({ "gh", "repo", "create", Repo, "--private", "--source", ".",
+                      "--remote", "origin", "--push" }, Path);
+        }
+    } catch(...) {
+        std::string Message;
+        try { throw; }
+        catch(const std::string &M) { Message = M; }
+        catch(const char *M) { Message = M; }
+        catch(const std::exception &E) { Message = E.what(); }
+        if(!GitHubTouched) {
+            chdir("/");
+            fs::remove_all(Path, Ec);
+            Fail(Message + " (removed " + Path + ")");
+        } else {
+            Fail(Message + " (local project left at " + Path + ")");
+        }
+        return EXIT_FAILURE;
+    }
+
+    std::cout << Path << std::endl;
+    return EXIT_SUCCESS;
 }
 
 void CMakeAdd(const std::string& cmakeFilePath, const std::string& filePathToAdd) {
