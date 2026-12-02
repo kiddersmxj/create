@@ -1,0 +1,22 @@
+# create's Steward agent. Installed by `make steward-install`, which fills in
+# @REPO@. See docs/steward.md.
+[Unit]
+Description=create Steward agent: new projects from the phone
+After=network-online.target
+
+[Service]
+# open -R needs X, and create, ccorral and open need the PATH Max's shell has.
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin
+# No EnvironmentFile: the agent reads ~/.config/create/steward.env itself, so
+# its key never sits in the environment of what it launches.
+# Localhost only. The fleet address is a roster sidecar proxying to this port.
+ExecStart=@REPO@/libexec/create-steward serve
+# Launched terminals get a scope of their own (systemd-run --scope), so a
+# restart here never takes a Claude window with it.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

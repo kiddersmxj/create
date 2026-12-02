@@ -1,0 +1,7 @@
+service: create
+port: 8813
+expose: https
+sensitive: true
+description: create's Steward agent; makes new projects in ~/devel from the phone
+reached_by: mxj-usvr-0       # only steward-api calls it
+follows: work                # runs where the sessions are, like ccorral's agent

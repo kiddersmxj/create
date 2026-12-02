@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""create-steward: create's Steward agent.
+
+Puts a Create card in Steward with a "New project" button. Pressing it runs
+`create -c -t blank -n NAME` on this machine and, if asked, starts a Claude
+session in the new folder. See docs/steward.md.
+
+usage: create-steward serve      run the agent (the systemd unit runs this)
+       create-steward report     send one heartbeat and print its result
+       create-steward contract   print the card as JSON, nothing sent
+
+An edit to this file needs `systemctl --user restart create-steward`.
+
+Python stdlib only. Paths and binaries can be overridden from the environment
+for testing (see docs/steward.md); the defaults are what the unit uses.
+"""
+
+import hmac
+import http.server
+import json
+import os
+import pathlib
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+REPO = pathlib.Path(os.path.realpath(__file__)).parent.parent
+XDG_CONFIG = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+XDG_STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state")
+
+
+def _env_path(name, default):
+    return pathlib.Path(os.path.expanduser(os.environ.get(name) or str(default)))
+
+
+ENV_FILE = _env_path("CREATE_STEWARD_ENV", XDG_CONFIG / "create" / "steward.env")
+STATE_FILE = _env_path("CREATE_STEWARD_STATE", XDG_STATE / "create" / "steward-history.json")
+DEVEL = _env_path("CREATE_DEVEL_DIR", HOME / "devel")
+CREATE_BIN = os.environ.get("CREATE_BIN", "create")
+CCORRAL_BIN = os.environ.get("CREATE_CCORRAL_BIN", "ccorral")
+OPEN_BIN = os.environ.get("CREATE_OPEN_BIN", "open")
+BIND = os.environ.get("CREATE_STEWARD_BIND", "127.0.0.1")
+PORT = int(os.environ.get("CREATE_STEWARD_PORT", "8813"))
+SCOPE = os.environ.get("CREATE_LAUNCH_SCOPE", "1") == "1"
+POLL = int(os.environ.get("CREATE_STEWARD_POLL", "15"))
+HOST = os.uname().nodename
+
+DEFAULT_STEWARD_URL = "https://steward.anoa-tuatara.ts.net"
+DEFAULT_CALLBACK_URL = "https://create.anoa-tuatara.ts.net"
+HOST_ID = "create"
+SERVICE_ID = "create.projects"
+NAME = "Create"
+SOURCE = "create"
+KEEP = 10
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+COLOURS = ["none", "red", "green", "yellow", "blue", "purple", "cyan", "orange", "pink"]
+
+CREATE_TIMEOUT = 300      # GitHub repo creation can be slow
+STEP_TIMEOUT = 30
+HTTP_TIMEOUT = 10
+
+
+def log(msg):
+    print(f"create-steward: {msg}", file=sys.stderr, flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def env():
+    """steward.env, re-read on every use so a freshly minted key needs no restart."""
+    out = {}
+    try:
+        for line in ENV_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def steward_url():
+    return (env().get("STEWARD_URL") or DEFAULT_STEWARD_URL).rstrip("/")
+
+
+def tilde(path):
+    h = str(HOME)
+    return "~" + path[len(h):] if path == h or path.startswith(h + "/") else path
+
+
+def child_env():
+    """Environment for what we run: X, Max's PATH, none of our secrets."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith("STEWARD_")}
+    e.setdefault("DISPLAY", ":0")
+    return e
+
+
+def version():
+    try:
+        r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# ── History: the last KEEP runs, newest first, kept across restarts ────────
+
+_lock = threading.Lock()
+_history = []
+_running = {}          # name -> the history entry being worked on
+
+
+def load_history():
+    global _history
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        if isinstance(data, list):
+            _history = [h for h in data if isinstance(h, dict)][:KEEP]
+    except (OSError, ValueError):
+        _history = []
+    # A run cut short by a restart never finished: say so rather than spin.
+    for h in _history:
+        if h.get("state") == "running":
+            h.update(state="failed", error="interrupted by an agent restart")
+
+
+def save_history():
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(_history[:KEEP], indent=2))
+        os.replace(tmp, STATE_FILE)
+    except OSError as ex:
+        log(f"could not save {STATE_FILE}: {ex}")
+
+
+# ── Running create ────────────────────────────────────────────────────────
+
+def last_line(text):
+    lines = [l.strip() for l in (text or "").strip().splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def run(cmd, timeout):
+    """(ok, stdout, reason). reason is one line for a person to read."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=child_env(), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, "", f"{os.path.basename(cmd[0])} took longer than {timeout}s"
+    except OSError as ex:
+        return False, "", f"could not run {cmd[0]}: {ex.strerror or ex}"
+    if r.returncode != 0:
+        return False, r.stdout, last_line(r.stderr) or last_line(r.stdout) \
+            or f"{os.path.basename(cmd[0])} exited {r.returncode}"
+    return True, r.stdout, ""
+
+
+def create_cmd(opts):
+    cmd = [CREATE_BIN, "-c", "-t", "blank", "-n", opts["name"]]
+    if not opts["github"]:
+        cmd.append("--no-github")
+    if not opts["ccorral"]:
+        cmd.append("--no-ccorral")
+    elif opts["colour"] != "none":
+        cmd += ["--colour", opts["colour"]]
+    return cmd
+
+
+def launch_cmd(path):
+    """open -R, in a scope of its own when run under systemd, so the terminal
+    is not in this service's cgroup and a restart never closes it."""
+    cmd = [OPEN_BIN, "-R", path]
+    if SCOPE and shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--scope", "--quiet",
+               "--unit", f"create-launch-{os.getpid()}-{int(time.time() * 1000)}"] + cmd
+    return cmd
+
+
+def work(entry, opts):
+    name = opts["name"]
+    steps = entry["steps"]
+    try:
+        ok, out, reason = run(create_cmd(opts), CREATE_TIMEOUT)
+        path = last_line(out) if ok else ""
+        if ok and not os.path.isabs(path):
+            ok, reason = False, "create succeeded but did not print the project path"
+        if not ok:
+            steps["created"] = "failed"
+            steps["github"] = "not run" if opts["github"] else "skipped"
+            steps["session"] = "not run" if opts["open"] else "skipped"
+            entry.update(state="failed", error=reason)
+            log(f"{name}: create failed: {reason}")
+            return
+        entry["path"] = path
+        steps["created"] = "done"
+        steps["github"] = "done" if opts["github"] else "skipped"
+        log(f"{name}: created at {path}")
+
+        if opts["open"]:
+            tok, _, treason = run([CCORRAL_BIN, "trust", path], STEP_TIMEOUT)
+            if not tok:
+                # Not fatal: Claude asks about trust itself when it opens.
+                entry["note"] = f"ccorral trust failed: {treason}"
+                log(f"{name}: ccorral trust failed, continuing: {treason}")
+            lok, _, lreason = run(launch_cmd(path), STEP_TIMEOUT)
+            if lok:
+                steps["session"] = "done"
+                log(f"{name}: session launched")
+            else:
+                steps["session"] = "failed"
+                entry["error"] = f"session not launched: {lreason}"
+                log(f"{name}: open -R failed: {lreason}")
+        else:
+            steps["session"] = "skipped"
+        entry["state"] = "done"
+    except Exception as ex:  # never leave an entry spinning
+        entry.update(state="failed", error=f"agent error: {ex}")
+        log(f"{name}: {ex}")
+    finally:
+        entry["finishedAt"] = now_iso()
+        with _lock:
+            _running.pop(name, None)
+            save_history()
+        heartbeat()
+        notify_result(entry)
+
+
+def notify_result(entry):
+    name = entry["name"]
+    steps = entry["steps"]
+    if entry["state"] != "done":
+        return emit(f"{name} not created", entry.get("error") or "unknown error", "warning")
+    parts = [tilde(entry.get("path", ""))]
+    if steps.get("github") == "done":
+        parts.append("GitHub repo created")
+    if steps.get("session") == "done":
+        parts.append("Claude session opened")
+    elif steps.get("session") == "failed":
+        parts.append(entry.get("error", "session not launched"))
+    if entry.get("note"):
+        parts.append(entry["note"])
+    sev = "warning" if steps.get("session") == "failed" else "info"
+    emit(f"Created {name}", ". ".join(p for p in parts if p) + ".", sev)
+
+
+class Refused(Exception):
+    def __init__(self, code, body):
+        super().__init__(str(body))
+        self.code = code
+        self.body = body
+
+
+def validation(fields):
+    return Refused(400, {"error": "validation", "fields": fields,
+                         "message": "Nothing was created."})
+
+
+def parse_inputs(body):
+    fields = {}
+    name = body.get("name")
+    if not isinstance(name, str) or not name.strip():
+        fields["name"] = "Give the project a name."
+    else:
+        name = name.strip()
+        if not NAME_RE.match(name):
+            fields["name"] = ("Letters, digits, '.', '_' and '-' only, "
+                              "starting with a letter or digit.")
+        elif len(name) > 100:
+            fields["name"] = "At most 100 characters."
+        elif (DEVEL / name).exists():
+            fields["name"] = f"{tilde(str(DEVEL / name))} already exists."
+    opts = {"name": name}
+    for key, default in (("github", True), ("ccorral", True), ("open", True)):
+        v = body.get(key, default)
+        if v is None:
+            v = default
+        if not isinstance(v, bool):
+            fields[key] = "Must be on or off."
+        opts[key] = v
+    colour = body.get("colour") or "none"
+    if colour not in COLOURS:
+        fields["colour"] = "Pick one of: " + ", ".join(COLOURS) + "."
+    opts["colour"] = colour
+    if fields:
+        raise validation(fields)
+    return opts
+
+
+def start(body):
+    opts = parse_inputs(body)
+    name = opts["name"]
+    with _lock:
+        if name in _running:
+            raise Refused(409, {"detail": f"Already creating {name}."})
+        entry = {"id": f"{int(time.time())}-{name}", "name": name, "state": "running",
+                 "startedAt": now_iso(),
+                 "options": {k: opts[k] for k in ("github", "ccorral", "colour", "open")},
+                 "steps": {"created": "running",
+                           "github": "pending" if opts["github"] else "skipped",
+                           "session": "pending" if opts["open"] else "skipped"}}
+        _running[name] = entry
+        _history.insert(0, entry)
+        del _history[KEEP:]
+        save_history()
+    threading.Thread(target=work, args=(entry, opts), daemon=True).start()
+    return f"Creating {name}"
+
+
+# ── The contract ──────────────────────────────────────────────────────────
+
+NEW_PROJECT = {
+    "key": "new_project", "label": "New project",
+    "description": "Make a blank project in ~/devel on " + HOST + ".",
+    "inputs": [
+        {"key": "name", "type": "string", "label": "Name",
+         "pattern": NAME_RE.pattern,
+         "description": "Letters, digits, '.', '_' and '-'. Becomes ~/devel/NAME."},
+        {"key": "github", "type": "bool", "label": "Create GitHub repo", "default": True},
+        {"key": "ccorral", "type": "bool", "label": "Write .ccorral file", "default": True},
+        {"key": "colour", "type": "enum", "label": "Colour", "options": COLOURS,
+         "default": "none", "description": "Tag colour in the .ccorral file."},
+        {"key": "open", "type": "bool", "label": "Open Claude session", "default": True},
+    ],
+}
+
+STEP_LABELS = (("created", "Created"), ("github", "GitHub repo"),
+               ("session", "Session launched"))
+
+
+def summary(h):
+    if h["state"] == "running":
+        return "creating"
+    if h["state"] == "failed":
+        return "failed: " + (h.get("error") or "unknown")
+    done = ["created"]
+    if h["steps"].get("github") == "done":
+        done.append("GitHub")
+    s = h["steps"].get("session")
+    if s == "done":
+        done.append("session open")
+    elif s == "failed":
+        done.append("session failed")
+    return ", ".join(done)
+
+
+def history_row(h):
+    children = [{"key": "at", "label": "Started", "value": h["startedAt"],
+                 "format": "timestamp"}]
+    if h.get("path"):
+        children.append({"key": "path", "label": "Folder", "value": tilde(h["path"])})
+    for k, label in STEP_LABELS:
+        children.append({"key": k, "label": label, "value": h["steps"].get(k, "")})
+    if h.get("error"):
+        children.append({"key": "error", "label": "Error", "value": h["error"]})
+    if h.get("note"):
+        children.append({"key": "note", "label": "Note", "value": h["note"]})
+    return {"key": "p-" + re.sub(r"[^A-Za-z0-9._-]", "-", h["id"]), "label": h["name"],
+            "value": summary(h), "children": children}
+
+
+def contract():
+    with _lock:
+        hist = [dict(h, steps=dict(h["steps"])) for h in _history]
+    if hist:
+        latest = hist[0]
+        headline = f"{latest['name']}: {summary(latest)}"
+    else:
+        headline = "nothing created yet"
+    data = [
+        {"key": "host", "label": "Host", "value": HOST},
+        {"key": "latest", "label": "Latest", "value": headline},
+    ]
+    if hist:
+        data.append({"key": "latest_at", "label": "At",
+                     "value": hist[0].get("finishedAt") or hist[0]["startedAt"],
+                     "format": "timestamp"})
+        failed = sum(1 for h in hist if h["state"] == "failed")
+        data.append({"key": "recent", "label": "Recent projects",
+                     "value": f"{len(hist)} shown" + (f", {failed} failed" if failed else ""),
+                     "navigate": True, "children": [history_row(h) for h in hist]})
+    return {
+        "id": SERVICE_ID, "name": NAME, "hostId": HOST_ID,
+        "health": "ok", "lastCheckAt": now_iso(), "version": version(),
+        "callbackUrl": env().get("STEWARD_CALLBACK_URL") or DEFAULT_CALLBACK_URL,
+        "actions": [NEW_PROJECT],
+        "data": data,
+    }
+
+
+def report_body():
+    return {"schemaVersion": 2, "services": [contract()]}
+
+
+# ── Talking to Steward ────────────────────────────────────────────────────
+
+_hb = {"fails": 0, "at": 0.0}
+_hb_lock = threading.Lock()
+
+
+def post(url, body, headers):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            return r.status, r.read(400).decode(errors="replace")
+    except urllib.error.HTTPError as ex:
+        return ex.code, ex.read(400).decode(errors="replace")
+    except (OSError, ValueError) as ex:
+        return 0, str(ex)
+
+
+def heartbeat():
+    """Send the card. Returns the HTTP status, or None when there is no key."""
+    key = env().get("STEWARD_AGENT_KEY")
+    if not key:
+        return None
+    with _hb_lock:
+        code, text = post(steward_url() + "/api/agent/report", report_body(),
+                          {"X-Steward-Agent-Key": key})
+        _hb["at"] = time.time()
+        if code == 200:
+            _hb["fails"] = 0
+        else:
+            _hb["fails"] += 1
+            log(f"heartbeat {code or 'failed'}: {text}")
+        return code
+
+
+def emit(title, body, severity="info"):
+    jwt = env().get("STEWARD_JWT")
+    if not jwt:
+        log(f"no STEWARD_JWT, notification not sent: {title}")
+        return None
+    code, text = post(steward_url() + "/api/notifications/emit",
+                      {"title": title, "body": body, "severity": severity,
+                       "source": SOURCE, "icon": SOURCE,
+                       "hostId": HOST_ID, "serviceId": SERVICE_ID},
+                      {"Authorization": "Bearer " + jwt})
+    if code not in (200, 201, 202):
+        log(f"notify {code or 'failed'}: {text}")
+    return code
+
+
+def loop():
+    """Heartbeat every STEWARD_REPORT_INTERVAL_MIN (default 5). Five failures
+    in a row notify, then exit so systemd restarts the agent."""
+    while True:
+        try:
+            interval = 60 * float(env().get("STEWARD_REPORT_INTERVAL_MIN") or 5)
+            if time.time() - _hb["at"] >= interval:
+                if heartbeat() is None:
+                    _hb["at"] = time.time()
+                    log("no STEWARD_AGENT_KEY: heartbeat skipped")
+            if _hb["fails"] >= 5:
+                log("5 heartbeats failed in a row; exiting for a restart")
+                # At most one of these an hour, or a long outage would send
+                # one per restart.
+                mark = STATE_FILE.with_name("steward-restart-notified")
+                try:
+                    recent = time.time() - mark.stat().st_mtime < 3600
+                except OSError:
+                    recent = False
+                if not recent:
+                    emit("Create agent restarting", "Five heartbeats to Steward "
+                         "failed in a row, so the agent is restarting.", "warning")
+                    try:
+                        mark.parent.mkdir(parents=True, exist_ok=True)
+                        mark.touch()
+                    except OSError:
+                        pass
+                os._exit(1)
+        except Exception as ex:  # keep the loop alive whatever one cycle does
+            log(f"cycle failed: {ex}")
+        time.sleep(POLL)
+
+
+# ── HTTP, all behind the agent key ────────────────────────────────────────
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "create-steward"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authed(self):
+        want = env().get("STEWARD_AGENT_KEY", "")
+        got = self.headers.get("X-Steward-Agent-Key", "")
+        # An unset key refuses everything rather than serving openly.
+        if want and hmac.compare_digest(want.encode(), got.encode()):
+            return True
+        self.send_json({"error": "unauthorized"}, 401)
+        return False
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        obj = json.loads(raw or b"{}")
+        if not isinstance(obj, dict):
+            raise ValueError("body must be a JSON object")
+        return obj
+
+    def do_GET(self):
+        if not self.authed():
+            return
+        route = self.path.split("?")[0]
+        if route == "/v1/inventory":
+            return self.send_json(report_body())
+        if route == "/steward/config":
+            return self.send_json({})
+        return self.send_json({"detail": "no such route"}, 404)
+
+    def do_PATCH(self):
+        if not self.authed():
+            return
+        if self.path.split("?")[0] != "/steward/config":
+            return self.send_json({"detail": "no such route"}, 404)
+        try:
+            patch = self.body()
+        except ValueError:
+            return self.send_json({"detail": "bad json"}, 400)
+        if patch:
+            return self.send_json({"error": "validation",
+                                   "fields": {k: "no such setting" for k in patch},
+                                   "message": "Nothing was saved."}, 400)
+        return self.send_json({"ok": True, "changed": {}, "current": {}})
+
+    def do_POST(self):
+        if not self.authed():
+            return
+        route = self.path.split("?")[0]
+        if not route.startswith("/steward/action/"):
+            return self.send_json({"detail": "no such route"}, 404)
+        try:
+            body = self.body()
+        except ValueError:
+            return self.send_json({"detail": "bad json"}, 400)
+        key = route[len("/steward/action/"):]
+        if key != "new_project":
+            return self.send_json({"detail": f"no such action: {key}"}, 404)
+        try:
+            msg = start(body)
+        except Refused as r:
+            return self.send_json(r.body, r.code)
+        threading.Thread(target=heartbeat, daemon=True).start()
+        return self.send_json({"ok": True, "action": key, "message": msg})
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def cmd_serve():
+    load_history()
+    save_history()
+    if not env().get("STEWARD_AGENT_KEY"):
+        log(f"no STEWARD_AGENT_KEY in {ENV_FILE}: every request will be refused "
+            "and no heartbeat sent until it is minted")
+    srv = Server((BIND, PORT), Handler)
+    log(f"listening on {BIND}:{PORT} as {HOST_ID} on {HOST}")
+    threading.Thread(target=loop, daemon=True).start()
+    srv.serve_forever()
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "serve":
+        cmd_serve()
+    elif cmd == "report":
+        load_history()
+        code = heartbeat()
+        print(f"not configured: no STEWARD_AGENT_KEY in {ENV_FILE}" if code is None
+              else f"heartbeat {code}")
+        return 0 if code in (None, 200) else 1
+    elif cmd == "contract":
+        load_history()
+        print(json.dumps(report_body(), indent=2))
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
