@@ -1,0 +1,134 @@
+# The Steward card
+
+`libexec/create-steward` puts a Create card in Steward with one button, **New
+project**. It runs `create` on mxj-arch-2 to make a blank project in `~/devel`
+and can open a Claude session in it.
+
+## Identity
+
+| Thing | Value |
+|---|---|
+| hostId | `create` |
+| service id | `create.projects` |
+| name | `Create` |
+| notification source | `create` |
+| notification avatar | `create` (registry name, uploaded with `make steward-icon`) |
+| env file | `~/.config/create/steward.env`, mode 600 |
+| history | `~/.local/state/create/steward-history.json`, last 10 runs |
+| listens on | `127.0.0.1:8813` only |
+| fleet address | `https://create.anoa-tuatara.ts.net`, roster service `create` (`.roster`), `reached_by: mxj-usvr-0` |
+| unit | `create-steward.service`, a systemd user unit |
+
+The env file holds `STEWARD_AGENT_KEY` and `STEWARD_JWT`, both written by
+Steward's own mint scripts (below), never by hand. Optional lines:
+`STEWARD_URL` (default `https://steward.anoa-tuatara.ts.net`),
+`STEWARD_CALLBACK_URL` (default the fleet address above) and
+`STEWARD_REPORT_INTERVAL_MIN` (default 5). The agent reads the file itself on
+every use, so a newly minted key needs no restart, and the unit has no
+`EnvironmentFile=`, so the key never reaches what the agent runs. Anything it
+runs also gets `STEWARD_*` stripped from its environment.
+
+With no key, every request gets 401 and no heartbeat is sent. The key is
+compared in constant time.
+
+## New project
+
+Inputs:
+
+| Input | Type | Default |
+|---|---|---|
+| Name | string, `^[A-Za-z0-9][A-Za-z0-9._-]*$` | none |
+| Create GitHub repo | bool | on |
+| Write .ccorral file | bool | on |
+| Colour | none, red, green, yellow, blue, purple, cyan, orange, pink | none |
+| Open Claude session | bool | on |
+
+1. Checked at once. A bad name, a name whose `~/devel/NAME` exists, a non-bool
+   switch or an unknown colour answers 400 with Steward's per-field shape
+   (`error: validation`, `fields`). A second press for a name already being
+   created answers 409.
+2. Answered 200, then in the background:
+   `create -c -t blank -n NAME [--no-github] [--no-ccorral] [--colour COLOUR]`.
+   The colour goes only when the .ccorral file is on and the colour is not
+   none. `create` prints the project path as its last stdout line; a non-zero
+   exit fails the run with its last stderr line as the reason. Timeout 300s.
+3. With Open Claude session on: `ccorral trust <dir>`, then `open -R <dir>`
+   inside `systemd-run --user --scope`, the same way ccorral's own agent
+   launches, so a restart of this agent never closes the terminal. A failed
+   trust is logged and noted, and the launch goes ahead.
+4. A heartbeat, then one notification.
+
+## Live card
+
+| Row | Shows |
+|---|---|
+| Host | the machine it runs on |
+| Latest | the newest run: "NAME: created, GitHub, session open" or "NAME: failed: reason" |
+| At | when that run finished |
+| Recent projects | the last 10 runs; each opens to its start time, folder, the result of each step (created, GitHub repo, session launched) and any error |
+
+A run that was in progress when the agent stopped shows as failed, "interrupted
+by an agent restart". No settings.
+
+## Notifications
+
+All carry `source` and `icon` `create` and the hostId and service id, so a tap
+opens the card.
+
+| When | Title | Severity |
+|---|---|---|
+| project created, session opened or not asked for | Created NAME | info |
+| project created, session launch failed | Created NAME | warning |
+| `create` failed | NAME not created | warning |
+| five heartbeats failed in a row (at most once an hour) | Create agent restarting | warning |
+
+The body gives the folder and what was done, or the reason. Nothing is sent on
+start, so a restart never re-announces anything.
+
+## Heartbeats
+
+Every 5 minutes, and after every action finishes. Every non-200 is logged.
+Every outbound call has a timeout. Five failures in a row exit the agent, and
+systemd restarts it.
+
+## Make targets
+
+| Target | Does |
+|---|---|
+| `steward-install` | writes the unit into `~/.config/systemd/user` with this checkout's path, reloads, and enables and starts it. No sudo |
+| `steward-status` | `systemctl --user status` of the unit |
+| `steward-restart` | restarts the unit |
+| `steward-logs` | the last 50 journal lines |
+| `steward-contract` | prints the card as JSON, sends nothing |
+| `steward-icon-render` | `assets/steward-icon.svg` to a 512px PNG |
+| `steward-icon` | uploads that PNG as avatar `create`, sourcing the env file inside the recipe shell so the token is never printed |
+
+## Testing overrides
+
+For running it against stubs: `CREATE_STEWARD_ENV`, `CREATE_STEWARD_STATE`,
+`CREATE_STEWARD_PORT`, `CREATE_DEVEL_DIR`, `CREATE_BIN`, `CREATE_CCORRAL_BIN`,
+`CREATE_OPEN_BIN`, and `CREATE_LAUNCH_SCOPE=0` to skip `systemd-run`.
+
+## Going live
+
+In this order on mxj-arch-2 (the key mint restarts the unit and waits for a
+heartbeat, so the unit has to exist first):
+
+```sh
+cd ~/devel/create && make steward-install
+cd ~/devel/create && roster-register
+# from a steward checkout:
+scripts/mint-agent-key.sh create --target mxj-arch-2 \
+    --env-file ~/.config/create/steward.env \
+    --restart 'systemctl --user restart create-steward'
+scripts/mint-agent-token.sh create --target mxj-arch-2 \
+    --env-file ~/.config/create/steward.env \
+    --restart 'systemctl --user restart create-steward'
+```
+
+Then, once the icon is chosen, `make steward-icon-render steward-icon`.
+
+Run it on one machine only. `.roster` says `follows: work`, as ccorral's agent
+does, so its sidecar runs where the sessions are; with custos the unit and the
+sidecar (`create-steward.service`, `roster-create.service`) also belong in
+custos's followers list, like ccorral's.
