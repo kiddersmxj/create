@@ -23,6 +23,10 @@ target_link_libraries(create
 )
 target_compile_features(create PUBLIC cxx_std_20)
 
+# libstd-k lives in /usr/local/lib, which the loader only searches when the shell
+# sets LD_LIBRARY_PATH. Bake the path in so create also runs from the Steward agent
+set_target_properties(create PROPERTIES INSTALL_RPATH /usr/local/lib)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
