@@ -136,3 +136,11 @@ cd ~/devel/steward && scripts/mint-agent-token.sh create --target mxj-arch-2 \
     --restart 'systemctl --user restart create-steward'
 cd ~/devel/create && make steward-icon-render steward-icon
 ```
+
+## Gotchas
+
+- **`error while loading shared libraries: libstd-k.so.0`** in a failed run means
+  the installed `create` lacks its runpath. The agent runs under systemd, with
+  none of the shell's `LD_LIBRARY_PATH`, and `/usr/local/lib` is not in the
+  loader's config. `CMakeLists.txt` sets `INSTALL_RPATH`; reinstall with
+  `./install.sh`. Check with `readelf -d /usr/local/bin/create | grep RUNPATH`.
