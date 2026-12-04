@@ -109,26 +109,30 @@ For running it against stubs: `CREATE_STEWARD_ENV`, `CREATE_STEWARD_STATE`,
 `CREATE_STEWARD_PORT`, `CREATE_DEVEL_DIR`, `CREATE_BIN`, `CREATE_CCORRAL_BIN`,
 `CREATE_OPEN_BIN`, and `CREATE_LAUNCH_SCOPE=0` to skip `systemd-run`.
 
-## Going live
+## Status
 
-In this order on mxj-arch-2 (the key mint restarts the unit and waits for a
-heartbeat, so the unit has to exist first):
+Live since 2026-12-03 on mxj-arch-2: unit installed, fleet address registered,
+key and token minted, avatar uploaded, and `steward-admin agents check create`
+answers 200. The New project form needs Steward app build `2d07f7a` or later;
+older builds hide every action that takes inputs. Both units are in custos's
+followers list, so the card moves with the sessions like ccorral's. The agent
+does not read ccorral's holder file; the custos gate alone keeps it to one
+machine.
+
+## Setting it up again
+
+In this order on the machine holding the sessions (the key mint restarts the
+unit and waits for a heartbeat, so the unit has to exist first). None of it
+needs sudo:
 
 ```sh
 cd ~/devel/create && make steward-install
 cd ~/devel/create && roster-register
-# from a steward checkout:
-scripts/mint-agent-key.sh create --target mxj-arch-2 \
+cd ~/devel/steward && scripts/mint-agent-key.sh create --target mxj-arch-2 \
     --env-file ~/.config/create/steward.env \
     --restart 'systemctl --user restart create-steward'
-scripts/mint-agent-token.sh create --target mxj-arch-2 \
+cd ~/devel/steward && scripts/mint-agent-token.sh create --target mxj-arch-2 \
     --env-file ~/.config/create/steward.env \
     --restart 'systemctl --user restart create-steward'
+cd ~/devel/create && make steward-icon-render steward-icon
 ```
-
-Then, once the icon is chosen, `make steward-icon-render steward-icon`.
-
-Run it on one machine only. `.roster` says `follows: work`, as ccorral's agent
-does, so its sidecar runs where the sessions are; with custos the unit and the
-sidecar (`create-steward.service`, `roster-create.service`) also belong in
-custos's followers list, like ccorral's.
