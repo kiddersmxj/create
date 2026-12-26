@@ -323,7 +323,7 @@ def start(body):
 # ── The contract ──────────────────────────────────────────────────────────
 
 NEW_PROJECT = {
-    "key": "new_project", "label": "New project",
+    "key": "new_project", "label": "New project", "role": "primary",
     "description": "Make a blank project in ~/devel on " + HOST + ".",
     "inputs": [
         {"key": "name", "type": "string", "label": "Name",
@@ -396,6 +396,7 @@ def contract():
         "id": SERVICE_ID, "name": NAME, "hostId": HOST_ID,
         "health": "ok", "lastCheckAt": now_iso(), "version": version(),
         "callbackUrl": env().get("STEWARD_CALLBACK_URL") or DEFAULT_CALLBACK_URL,
+        "icon": "plus", "tint": "#8aa31f",
         "actions": [NEW_PROJECT],
         "data": data,
     }
