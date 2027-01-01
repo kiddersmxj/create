@@ -10,8 +10,8 @@ inline const tm *ltm = localtime(&now);
 const std::string Year = std::to_string(1900 + ltm->tm_year);
 const std::string UsageNotes = R"(usage: create [ -h/-v ] [ -a/-c/-q ] [ -t language ]
               [ -n name ] [ -C/-S/-M ] [ -f ]
-       create -c -t blank|cpp -n name [ --no-github ] [ --no-ccorral ]
-              [ --colour colour ]
+       create -c -t blank|cpp -n name [ -d dir ] [ --no-github ]
+              [ --no-ccorral ] [ --colour colour ]
 options:
     -h / --help         show help and usage notes
     -v / --version      print version and exit
@@ -24,6 +24,8 @@ options:
     -S / --struct       for c/cpp add a struct header
     -q / --quickstart   for c/cpp start a project with install and main
     -f / --force        force even if files exist
+    -d / --dir dir      with -c: make the project in dir instead of
+                        $CREATE_BASE or ~/devel
     --no-github         with -c: skip creating kiddersmxj/<name> on GitHub
     --no-ccorral        with -c: do not write a .ccorral file
     --colour colour     with -c: ccorral colour (red green yellow blue

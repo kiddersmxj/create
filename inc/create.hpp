@@ -23,6 +23,7 @@ struct CreateOptions {
     bool GitHub = true;
     bool Ccorral = true;
     std::string Colour;
+    std::string Dir;    // parent folder; empty means BasePath()
 };
 
 // false while BuildFS writes a new project: nothing to stage into yet

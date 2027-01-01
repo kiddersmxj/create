@@ -15,15 +15,17 @@ binary to `/usr/local/bin` (asks for sudo).
 ## New project
 
 ```
-create -c -t blank|cpp -n NAME [--no-github] [--no-ccorral] [--colour COLOUR]
+create -c -t blank|cpp -n NAME [-d DIR] [--no-github] [--no-ccorral] [--colour COLOUR]
 ```
 
-Makes `~/devel/NAME`, commits it on `main`, and by default creates the private
+Makes `~/devel/NAME` (or `DIR/NAME` with `-d`), commits it on `main`, and by default creates the private
 repo `kiddersmxj/NAME` with `gh` and pushes to it as `origin`.
 
 - `blank`: README, .gitignore, MIT LICENSE.
 - `cpp`: the CMake skeleton from the file standards (main, config, install.sh,
   CI workflow, README, LICENSE).
+- `-d DIR`: the folder to make it in. Relative paths are from the current
+  directory; missing folders are made.
 - `--no-github`: local repo only.
 - `--no-ccorral`: no `.ccorral` file. Otherwise one is written and gitignored.
 - `--colour`: red green yellow blue purple cyan orange pink, or none.
@@ -36,5 +38,5 @@ of stdout is the absolute project path. If a step fails before GitHub is
 touched the half-made directory is removed; if `gh repo create` fails the local
 project is left in place.
 
-Environment: `CREATE_BASE` replaces `~/devel`; `CREATE_FILESTANDARDS` replaces
+Environment: `CREATE_BASE` replaces `~/devel` when `-d` is not given; `CREATE_FILESTANDARDS` replaces
 the cached file standards (for testing a build before installing).

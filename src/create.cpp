@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     int NoGitHubFlag = 0;
     int NoCcorralFlag = 0;
     std::string Colour = "";
+    std::string Dir = "";
     std::string Additional = "";
     std::string Type = "";
     std::string Name = "";
@@ -36,12 +37,13 @@ int main(int argc, char** argv) {
         { "no-github", no_argument, &NoGitHubFlag, 1 },
         { "no-ccorral", no_argument, &NoCcorralFlag, 1 },
         { "colour", required_argument, NULL, 'o' },
+        { "dir", required_argument, NULL, 'd' },
         { 0 }
     };
 
     // Infinite loop, to be broken when we are done parsing options
     while (1) {
-        opt = getopt_long(argc, argv, "qhvcafmCSt:n:", Opts, 0);
+        opt = getopt_long(argc, argv, "qhvcafmCSt:n:d:", Opts, 0);
 
         // A return value of -1 indicates that there are no more options
         if (opt == -1) {
@@ -102,6 +104,9 @@ int main(int argc, char** argv) {
         case 'o':
             Colour = optarg;
             break;
+        case 'd':
+            Dir = optarg;
+            break;
         case 0:
             // long option that only sets a flag
             break;
@@ -138,6 +143,7 @@ int main(int argc, char** argv) {
         O.GitHub = !NoGitHubFlag;
         O.Ccorral = !NoCcorralFlag;
         O.Colour = Colour;
+        O.Dir = Dir;
         return CreateProject(O);
     }
 
@@ -532,7 +538,7 @@ int CreateProject(const CreateOptions &O) {
         return EXIT_FAILURE;
     }
 
-    const std::string Base = BasePath();
+    const std::string Base = O.Dir.empty() ? BasePath() : O.Dir + "/";
     const std::string Path = fs::absolute(fs::path(Base) / O.Name).lexically_normal().string();
     std::error_code Ec;
     if(fs::exists(fs::symlink_status(Path, Ec)) ) {
