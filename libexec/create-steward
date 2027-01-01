@@ -269,46 +269,34 @@ def validation(fields):
                          "message": "Nothing was created."})
 
 
-def folders():
-    """Where a project can go from the picker: ~/devel and each folder in it
-    that is not itself a repo, such as a folder grouping a client's repos."""
-    out = [tilde(str(DEVEL))]
-    try:
-        for d in sorted(DEVEL.iterdir(), key=lambda d: d.name.lower()):
-            if d.is_dir() and not d.name.startswith(".") and not (d / ".git").exists():
-                out.append(tilde(str(d)))
-    except OSError:
-        pass
-    return out
-
-
 def parse_folder(body, fields):
     """The folder to create in, as a real absolute path, or None with the
-    reason in fields. Other folder, when given, wins over the picker. Either
-    way it has to be inside the home folder."""
-    other = body.get("other")
-    if other is not None and not isinstance(other, str):
-        fields["other"] = "Must be a folder path."
+    reason in fields. In ~/devel unless that is switched off, and then Path,
+    taken from the home folder and made if missing."""
+    devel = body.get("devel", True)
+    if devel is None:
+        devel = True
+    if not isinstance(devel, bool):
+        fields["devel"] = "Must be on or off."
         return None
-    other = (other or "").strip()
-    if other:
-        key, raw = "other", other
-    else:
-        key, raw = "folder", body.get("folder") or tilde(str(DEVEL))
-        if raw not in folders():
-            fields["folder"] = "Pick one of the listed folders."
-            return None
-    path = pathlib.Path(os.path.expanduser(raw))
-    if not path.is_absolute():
-        fields[key] = "Give a full path, starting with ~/ or /."
+    if devel:
+        return DEVEL
+    raw = body.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        fields["path"] = "Give a path, or switch In ~/devel back on."
         return None
-    real = pathlib.Path(os.path.realpath(path))
+    # ~/x, /x and x all mean the same folder under home
+    rel = raw.strip()
+    if rel == "~" or rel.startswith("~/"):
+        rel = rel[1:]
+    rel = rel.lstrip("/")
     home = pathlib.Path(os.path.realpath(HOME))
+    real = pathlib.Path(os.path.realpath(home / rel))
     if real != home and home not in real.parents:
-        fields[key] = f"Must be inside {tilde(str(HOME))}."
+        fields["path"] = f"Must stay inside {tilde(str(HOME))}."
         return None
     if real.exists() and not real.is_dir():
-        fields[key] = f"{tilde(str(real))} is not a folder."
+        fields["path"] = f"{tilde(str(real))} is not a folder."
         return None
     return real
 
@@ -367,27 +355,24 @@ def start(body):
 
 # ── The contract ──────────────────────────────────────────────────────────
 
-def new_project():
-    """The button, rebuilt each heartbeat so a new client folder shows up."""
-    return {
-        "key": "new_project", "label": "New project", "role": "primary",
-        "description": "Make a blank project on " + HOST + ".",
-        "inputs": [
-            {"key": "name", "type": "string", "label": "Name",
-             "pattern": NAME_RE.pattern,
-             "description": "Letters, digits, '.', '_' and '-'. Becomes FOLDER/NAME."},
-            {"key": "folder", "type": "enum", "label": "Folder", "options": folders(),
-             "default": tilde(str(DEVEL))},
-            {"key": "other", "type": "string", "label": "Other folder",
-             "description": "Any folder in your home, e.g. ~/Projects. Used instead of "
-                            "the one picked above. Made if missing."},
-            {"key": "github", "type": "bool", "label": "Create GitHub repo", "default": True},
-            {"key": "ccorral", "type": "bool", "label": "Write .ccorral file", "default": True},
-            {"key": "colour", "type": "enum", "label": "Colour", "options": COLOURS,
-             "default": "none", "description": "Tag colour in the .ccorral file."},
-            {"key": "open", "type": "bool", "label": "Open Claude session", "default": True},
-        ],
-    }
+NEW_PROJECT = {
+    "key": "new_project", "label": "New project", "role": "primary",
+    "description": "Make a blank project on " + HOST + ".",
+    "inputs": [
+        {"key": "name", "type": "string", "label": "Name",
+         "pattern": NAME_RE.pattern,
+         "description": "Letters, digits, '.', '_' and '-'."},
+        {"key": "devel", "type": "bool", "label": "In ~/devel", "default": True},
+        {"key": "path", "type": "string", "label": "Path",
+         "description": "With In ~/devel off: the folder under ~ to make it in, "
+                        "e.g. Projects/clients. Made if missing."},
+        {"key": "github", "type": "bool", "label": "Create GitHub repo", "default": True},
+        {"key": "ccorral", "type": "bool", "label": "Write .ccorral file", "default": True},
+        {"key": "colour", "type": "enum", "label": "Colour", "options": COLOURS,
+         "default": "none", "description": "Tag colour in the .ccorral file."},
+        {"key": "open", "type": "bool", "label": "Open Claude session", "default": True},
+    ],
+}
 
 STEP_LABELS = (("created", "Created"), ("github", "GitHub repo"),
                ("session", "Session launched"))
@@ -449,7 +434,7 @@ def contract():
         "health": "ok", "lastCheckAt": now_iso(), "version": version(),
         "callbackUrl": env().get("STEWARD_CALLBACK_URL") or DEFAULT_CALLBACK_URL,
         "icon": "plus", "tint": "#8aa31f",
-        "actions": [new_project()],
+        "actions": [NEW_PROJECT],
         "data": data,
     }
 
