@@ -2,7 +2,7 @@
 
 `libexec/create-steward` puts a Create card in Steward with one button, **New
 project**. It runs `create` on mxj-arch-2 to make a blank project in `~/devel`
-and can open a Claude session in it.
+or another folder in the home folder, and can open a Claude session in it.
 
 ## Identity
 
@@ -38,17 +38,24 @@ Inputs:
 | Input | Type | Default |
 |---|---|---|
 | Name | string, `^[A-Za-z0-9][A-Za-z0-9._-]*$` | none |
+| Folder | `~/devel`, or a folder in it that is not a repo | `~/devel` |
+| Other folder | string, any path inside `~` | empty |
 | Create GitHub repo | bool | on |
 | Write .ccorral file | bool | on |
 | Colour | none, red, green, yellow, blue, purple, cyan, orange, pink | none |
 | Open Claude session | bool | on |
 
-1. Checked at once. A bad name, a name whose `~/devel/NAME` exists, a non-bool
-   switch or an unknown colour answers 400 with Steward's per-field shape
+1. Checked at once. Other folder, when filled in, wins over Folder; it is
+   expanded and resolved, must end up inside `~`, and is made if missing.
+   Folder's options are rebuilt each heartbeat, so a new client folder in
+   `~/devel` appears without a restart. A bad name, a name whose `FOLDER/NAME`
+   exists, a folder outside `~`, a Folder not in the list, a non-bool switch
+   or an unknown colour answers 400 with Steward's per-field shape
    (`error: validation`, `fields`). A second press for a name already being
    created answers 409.
 2. Answered 200, then in the background:
-   `create -c -t blank -n NAME [--no-github] [--no-ccorral] [--colour COLOUR]`.
+   `create -c -t blank -n NAME -d FOLDER [--no-github] [--no-ccorral] [--colour COLOUR]`,
+   FOLDER being the resolved absolute path.
    The colour goes only when the .ccorral file is on and the colour is not
    none. `create` prints the project path as its last stdout line; a non-zero
    exit fails the run with its last stderr line as the reason. Timeout 300s.
@@ -139,6 +146,9 @@ cd ~/devel/create && make steward-icon-render steward-icon
 
 ## Gotchas
 
+- **`create: unrecognized option '-d'`** or the usage text as a failed run's
+  reason means the installed `create` predates `-d`. Reinstall with
+  `./install.sh`.
 - **`error while loading shared libraries: libstd-k.so.0`** in a failed run means
   the installed `create` lacks its runpath. The agent runs under systemd, with
   none of the shell's `LD_LIBRARY_PATH`, and `/usr/local/lib` is not in the
